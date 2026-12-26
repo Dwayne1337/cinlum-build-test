@@ -537,6 +537,9 @@ jobs:
 
   publish:
     name: Verify and create GitHub Release
+    outputs:
+      verified: ${{ steps.readback.outputs.verified }}
+      digest: ${{ steps.readback.outputs.digest }}
     concurrency:
       group: cinlum-release-publication
       cancel-in-progress: false
@@ -666,6 +669,8 @@ jobs:
               print("Verified source archive",len(names),"members")
           print("Verified",len(list(root.iterdir())),"downloaded assets for",manifest["tag"])
           PY
+          echo "digest=$(sha256sum dist/release-manifest.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "verified=true" >> "$GITHUB_OUTPUT"
       - name: Attest the release workflow and artifacts
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
@@ -679,3 +684,77 @@ jobs:
           predicate-type: https://cinlum.com/attestations/release/v1
           predicate-path: dist/release-manifest.json
           create-storage-record: false
+
+  smoke:
+    name: Verify downloaded ${{ matrix.platform }} payload
+    needs: [prepare, publish]
+    if: ${{ !cancelled() && needs.publish.outputs.verified == 'true' }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.desktop_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      MANIFEST: ${{ needs.publish.outputs.digest }}
+    steps:
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - name: Fetch the payload by verified manifest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -p release-manifest.json
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess
+          from pathlib import Path
+          raw = Path("release-manifest.json").read_bytes()
+          assert hashlib.sha256(raw).hexdigest() == os.environ["MANIFEST"]
+          m = json.loads(raw)
+          assert m["commit"] == os.environ["GITHUB_SHA"] and m["tag"] == os.environ["TAG"]
+          platform = os.environ["PLATFORM"]
+          kind = platform + "-update" if platform == "windows-x64" else platform
+          entry, = [a for a in m["artifacts"] if a["kind"] == kind]
+          file = entry["file"]
+          subprocess.run(["gh","release","download",m["tag"],"--repo",os.environ["GITHUB_REPOSITORY"],"-p",file],check=True)
+          with open(file,"rb") as f:
+              assert hashlib.file_digest(f,"sha256").hexdigest() == entry["sha256"]
+          print("Verified",file)
+          PY
+      - name: Test the packaged executable and release stamp
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess, zipfile
+          from pathlib import Path
+          root = Path.cwd()
+          platform = os.environ["PLATFORM"]
+          m = json.loads(Path("release-manifest.json").read_bytes())
+          if platform == "windows-x64":
+              with zipfile.ZipFile(next(root.glob("*.nupkg"))) as package:
+                  package.extractall("payload")
+              exe, = (root/"payload").rglob("cinlum.exe")
+          elif platform == "macos-arm64":
+              subprocess.run(["pkgutil","--expand-full",next(root.glob("*.pkg")),"payload"],check=True)
+              app, = (root/"payload").rglob("Cinlum.app")
+              subprocess.run(["codesign","--verify","--deep","--strict",app],check=True)
+              exe = app/"Contents/MacOS/Cinlum"
+          else:
+              image, = root.glob("*.AppImage")
+              image.chmod(0o755)
+              subprocess.run([image,"--appimage-extract"],check=True,stdout=subprocess.DEVNULL,timeout=90)
+              exe, = [x for x in (root/"squashfs-root").rglob("cinlum") if x.is_file()]
+          version = json.loads(subprocess.check_output([exe,"--version","--json"],cwd=exe.parent,timeout=30))
+          for k in ("commit","version","name","channel","build"):
+              assert version[k] == m[k], (k,version[k],m[k])
+          assert version["arch"] == ("aarch64" if platform.endswith("arm64") else "x86_64")
+          assert version["os"] == platform.split("-")[0]
+          print("Verified packaged executable",version)
+          PY
