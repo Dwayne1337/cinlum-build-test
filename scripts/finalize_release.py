@@ -139,12 +139,14 @@ def download_verified(repository, asset: dict, target: Path) -> str:
 def verify_attestations(repository, path: Path, manifest: dict, digest: str) -> None:
     # Checkout does not change the OIDC source identity. The original release job
     # signs at workflow_commit; its custom predicate binds the application commit.
+    ref = ("refs/heads/ci/full-gate-overlap" if repository.repository == "Dwayne1337/cinlum-build-test"
+           else "refs/heads/main")
     for predicate in (PROVENANCE, PREDICATE):
         command = [
             "gh", "attestation", "verify", str(path), "--repo", repository.repository,
             "--signer-workflow", repository.repository + "/.github/workflows/release.yml",
             "--signer-digest", manifest["workflow_commit"],
-            "--source-digest", manifest["workflow_commit"], "--source-ref", "refs/heads/main",
+            "--source-digest", manifest["workflow_commit"], "--source-ref", ref,
             "--deny-self-hosted-runners", "--predicate-type", predicate, "--format", "json",
         ]
         result = subprocess.run(command, cwd=repository.root, text=True, encoding="utf-8",

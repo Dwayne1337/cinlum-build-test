@@ -58,7 +58,7 @@ env:
 jobs:
   prepare:
     if: >-
-      github.repository == 'Dwayne1337/cinlum-build-test' && github.event.repository.private &&
+      github.repository == 'Dwayne1337/cinlum-build-test' && github.actor_id == '68485800' &&
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/ci/full-gate-overlap' &&
       inputs.channel == 'nightly' && !inputs.publish && inputs.android && inputs.linux && inputs.macos && inputs.windows
     name: Select nightly or promote the tested source
@@ -626,6 +626,18 @@ jobs:
           fi
           cd dist
           sha256sum --check SHA256SUMS
+      - name: Attest the release workflow and artifacts
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: dist/*
+          create-storage-record: false
+      - name: Attest the selected application source and nightly promotion
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: dist/*
+          predicate-type: https://cinlum.com/attestations/release/v1
+          predicate-path: dist/release-manifest.json
+          create-storage-record: false
       - name: Draft, attach, verify and optionally publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -671,26 +683,29 @@ jobs:
           PY
           echo "digest=$(sha256sum dist/release-manifest.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "verified=true" >> "$GITHUB_OUTPUT"
-      - name: Attest the release workflow and artifacts
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
-        with:
-          subject-path: dist/*
-          create-storage-record: false
-      - name: Attest the selected application source and nightly promotion
-        if: ${{ !cancelled() && steps.readback.outcome == 'success' }}
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
-        with:
-          subject-path: dist/*
-          predicate-type: https://cinlum.com/attestations/release/v1
-          predicate-path: dist/release-manifest.json
-          create-storage-record: false
+      - name: Verify both attestation predicates for each downloaded asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PYTHONPATH=.release-tools/scripts python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          from finalize_release import FinalizationRepository, sha256_file, verify_attestations
+          repo = FinalizationRepository(os.environ["GITHUB_REPOSITORY"], Path.cwd())
+          draft = Path(os.environ["RUNNER_TEMP"]) / "draft-download"
+          manifest = json.loads((draft / "release-manifest.json").read_bytes())
+          for path in sorted(draft.iterdir()):
+              verify_attestations(repo, path, manifest, sha256_file(path))
+              print("Verified provenance and manifest", path.name)
+          PY
 
   smoke:
     name: Verify downloaded ${{ matrix.platform }} payload
     needs: [prepare, publish]
     if: ${{ !cancelled() && needs.publish.outputs.verified == 'true' }}
+    # Draft downloads require push access. Only the download step receives a token.
     permissions:
-      contents: read
+      contents: write
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.desktop_matrix) }}
