@@ -385,7 +385,10 @@ class ScheduledNightlySkipped(ValueError):
 def resolve(repository, *, channel: str, event: str, ref: str, sha: str, build: int,
             nightly_tag: str = "", nightly_manifest_sha256: str = "", pause_nightly: bool = False,
             now: dt.datetime | None = None, platforms: list[str] | None = None) -> dict:
-    if ref != "refs/heads/main" or event not in {"workflow_dispatch", "schedule"}:
+    rehearsal = (getattr(repository, "repository", "") == "Dwayne1337/cinlum-build-test"
+                 and ref == "refs/heads/ci/full-gate-overlap" and event == "workflow_dispatch"
+                 and channel == "nightly")
+    if (ref != "refs/heads/main" and not rehearsal) or event not in {"workflow_dispatch", "schedule"}:
         raise ValueError("Releases must be manually dispatched or scheduled from main")
     if channel not in {"nightly", "stable"} or (event == "schedule" and channel != "nightly"):
         raise ValueError("Scheduled releases must use nightly; stable promotion is manual")

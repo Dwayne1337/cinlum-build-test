@@ -121,7 +121,11 @@ def main() -> None:
     manifest = parse_json((directory / MANIFEST).read_bytes())
     candidate = parse_json(Path("release-version.json").read_bytes())
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    if (event not in {"workflow_dispatch", "schedule"} or os.environ["GITHUB_REF"] != "refs/heads/main"
+    rehearsal = (repository.repository == "Dwayne1337/cinlum-build-test"
+                 and os.environ["GITHUB_REF"] == "refs/heads/ci/full-gate-overlap"
+                 and event == "workflow_dispatch" and os.environ["PUBLISH_RELEASE"] == "false"
+                 and candidate["channel"] == "nightly")
+    if (event not in {"workflow_dispatch", "schedule"} or (os.environ["GITHUB_REF"] != "refs/heads/main" and not rehearsal)
             or candidate["workflow_commit"] != os.environ["GITHUB_SHA"]
             or candidate["commit"] != head or candidate["commit"] != os.environ["RELEASE_SHA"]
             or candidate["tag"] != os.environ["RELEASE_TAG"] or candidate["channel"] != os.environ["RELEASE_CHANNEL"]

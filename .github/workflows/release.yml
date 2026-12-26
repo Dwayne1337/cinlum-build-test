@@ -57,6 +57,10 @@ env:
 
 jobs:
   prepare:
+    if: >-
+      github.repository == 'Dwayne1337/cinlum-build-test' && github.event.repository.private &&
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/ci/full-gate-overlap' &&
+      inputs.channel == 'nightly' && !inputs.publish && inputs.android && inputs.linux && inputs.macos && inputs.windows
     name: Select nightly or promote the tested source
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -264,7 +268,7 @@ jobs:
   android-build:
     name: Assemble unsigned Android APK
     needs: prepare
-    if: github.ref == 'refs/heads/main' && needs.prepare.outputs.should_release == 'true' && needs.prepare.outputs.has_android == 'true'
+    if: github.ref == 'refs/heads/ci/full-gate-overlap' && needs.prepare.outputs.should_release == 'true' && needs.prepare.outputs.has_android == 'true'
     outputs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
       sha256: ${{ steps.digest.outputs.sha256 }}
@@ -352,8 +356,8 @@ jobs:
   android:
     name: Signed Android APK
     needs: [prepare, checks, android-build]
-    if: github.ref == 'refs/heads/main' && needs.prepare.outputs.has_android == 'true'
-    environment: android-release
+    if: github.ref == 'refs/heads/ci/full-gate-overlap' && needs.prepare.outputs.has_android == 'true'
+    environment: android-release-test
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -411,9 +415,26 @@ jobs:
           [[ "$EXPECTED" =~ ^[a-f0-9]{64}$ ]]
           [[ "$(sha256sum "$apk" | cut -d' ' -f1)" == "$EXPECTED" ]]
           "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$apk"
+      - name: Generate a disposable test identity on this runner only
+        id: fixture
+        run: |
+          umask 077
+          pass=$(openssl rand -hex 24)
+          echo "::add-mask::$pass"
+          tmp="$RUNNER_TEMP/fixture.p12"
+          keytool -genkeypair -alias rehearsal -dname "CN=Cinlum CI test only" -keyalg RSA -keysize 3072 -validity 3 -keystore "$tmp" -storepass "$pass" -storetype PKCS12
+          blob=$(base64 -w0 "$tmp")
+          rm -f "$tmp"
+          echo "::add-mask::$blob"
+          {
+            echo "ANDROID_KEYSTORE_BASE64=$blob"
+            echo "ANDROID_KEYSTORE_PASSWORD=$pass"
+            echo "ANDROID_KEY_ALIAS=rehearsal"
+            echo "ANDROID_KEY_PASSWORD=$pass"
+          } >> "$GITHUB_OUTPUT"
       - name: Decode private signing material
         env:
-          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_BASE64: ${{ steps.fixture.outputs.ANDROID_KEYSTORE_BASE64 }}
         run: |
           python3 - <<'PY'
           import base64, os
@@ -429,9 +450,9 @@ jobs:
           PY
       - name: Sign the verified APK
         env:
-          CINLUM_ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          CINLUM_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          CINLUM_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          CINLUM_ANDROID_STORE_PASSWORD: ${{ steps.fixture.outputs.ANDROID_KEYSTORE_PASSWORD }}
+          CINLUM_ANDROID_KEY_ALIAS: ${{ steps.fixture.outputs.ANDROID_KEY_ALIAS }}
+          CINLUM_ANDROID_KEY_PASSWORD: ${{ steps.fixture.outputs.ANDROID_KEY_PASSWORD }}
         run: |
           test -n "$CINLUM_ANDROID_STORE_PASSWORD"
           test -n "$CINLUM_ANDROID_KEY_ALIAS"
@@ -553,7 +574,7 @@ jobs:
       RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
       RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
       WORKFLOW_SHA: ${{ github.sha }}
-      PUBLISH_RELEASE: ${{ github.event_name == 'schedule' || inputs.publish }}
+      PUBLISH_RELEASE: 'false'
       HAS_ANDROID: ${{ needs.prepare.outputs.has_android }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -602,21 +623,59 @@ jobs:
           fi
           cd dist
           sha256sum --check SHA256SUMS
-      - name: Attest the release workflow and artifacts
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
-        with:
-          subject-path: dist/*
-          create-storage-record: false
-      - name: Attest the selected application source and nightly promotion
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
-        with:
-          subject-path: dist/*
-          predicate-type: https://cinlum.com/attestations/release/v1
-          predicate-path: dist/release-manifest.json
-          create-storage-record: false
       - name: Draft, attach, verify and optionally publish
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG_TOKEN: ${{ secrets.RELEASE_TAG_TOKEN }}
           NIGHTLY_VARIABLES_READ_TOKEN: ${{ github.event_name == 'schedule' && secrets.NIGHTLY_VARIABLES_READ_TOKEN || '' }}
         run: python3 .release-tools/scripts/publish_release.py
+      - name: Download the draft and verify all files against the build
+        id: readback
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$PUBLISH_RELEASE" = false
+          test "$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq .object.sha)" = "$GITHUB_SHA"
+          out="$RUNNER_TEMP/draft-download"
+          mkdir "$out"
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" -D "$out"
+          diff -qr dist "$out"
+          (cd "$out" && sha256sum --strict --check SHA256SUMS)
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.0.0"
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$out"/*.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$out"/*.apk
+          python3 - "$out" <<'PY'
+          import json, os, sys, tarfile, zipfile
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          manifest = json.loads((root / "release-manifest.json").read_bytes())
+          assert manifest["commit"] == manifest["workflow_commit"] == os.environ["GITHUB_SHA"]
+          assert manifest["tag"] == os.environ["RELEASE_TAG"]
+          assert manifest["platforms"] == ["macos", "windows", "linux", "android"]
+          for pkg in [*root.glob("*.nupkg"), *root.glob("*.apk")]:
+              with zipfile.ZipFile(pkg) as archive:
+                  assert archive.testzip() is None, pkg
+              print("Verified archive",pkg.name)
+          with tarfile.open(next(root.glob("*-source.tar.gz")), "r|gz") as src:
+              names = [entry.name for entry in src]
+              assert any(x.endswith("/Cargo.lock") for x in names)
+              assert any(x.endswith("/release-version.json") for x in names)
+              assert not any(x.endswith(("/cinlum-release.jks", "/fixture.p12")) for x in names)
+              print("Verified source archive",len(names),"members")
+          print("Verified",len(list(root.iterdir())),"downloaded assets for",manifest["tag"])
+          PY
+      - name: Attest the release workflow and artifacts
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: dist/*
+          create-storage-record: false
+      - name: Attest the selected application source and nightly promotion
+        if: ${{ !cancelled() && steps.readback.outcome == 'success' }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: dist/*
+          predicate-type: https://cinlum.com/attestations/release/v1
+          predicate-path: dist/release-manifest.json
+          create-storage-record: false
